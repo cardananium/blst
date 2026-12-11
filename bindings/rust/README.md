@@ -2,6 +2,15 @@
 
 The `blst` crate provides a rust interface to the blst BLS12-381 signature library.
 
+> **Modified fork (branch `wasm32-mont`).** This is not the upstream crate: on
+> 32-bit-limb, no-assembly targets — wasm32 in particular — `src/no_asm.h`
+> carries an unrolled lazy-carry Montgomery multiplication for the 384- and
+> 256-bit fields, and unrolled modular add/sub/mul_by_3/lshift/cneg for the
+> same two sizes, in place of the generic run-time-`n` loops. Native targets
+> with assembly are unchanged. See `CHANGES-wasm32.md` at the repository root
+> for the description, the bound proof and the test. Licensed as upstream,
+> Apache-2.0 (`LICENSE`).
+
 ## Build
 [bindgen](https://github.com/rust-lang/rust-bindgen) is used to generate FFI bindings to blst.h. Then [build.rs](https://github.com/supranational/blst/blob/master/bindings/rust/build.rs) invokes C compiler to compile everything into libblst.a within the rust target build area. On Linux it's possible to choose compiler by setting `CC` environment variable.
 

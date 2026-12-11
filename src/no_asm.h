@@ -2,6 +2,11 @@
  * Copyright Supranational LLC
  * Licensed under the Apache License, Version 2.0, see LICENSE for details.
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * MODIFIED from supranational/blst (Apache-2.0 section 4(b) notice): the
+ * Montgomery multiplication and the modular add_mod / sub_mod / mul_by_3_mod /
+ * lshift_mod / cneg_mod for 32-bit limbs are specialised below, see
+ * CHANGES-wasm32.md in this fork.
  */
 
 #if LIMB_T_BITS==32
@@ -26,6 +31,11 @@ typedef unsigned long long llimb_t;
 # endif
 #endif
 
+#if LIMB_T_BITS==32 && defined(__GNUC__)
+__attribute__((unused))     /* 32-bit-limb builds call only the n=12 and n=8
+                               specialisations further down; this stays as
+                               the reference they are tested against */
+#endif
 static void mul_mont_n(limb_t ret[], const limb_t a[], const limb_t b[],
                        const limb_t p[], limb_t n0, size_t n)
 {
@@ -81,6 +91,132 @@ static void mul_mont_n(limb_t ret[], const limb_t a[], const limb_t b[],
         ret[i] = (ret[i] & ~mask) | (tmp[i] & mask);
 }
 
+#if LIMB_T_BITS==32
+/*
+ * Lazy-carry Montgomery multiplication for 32-bit limbs (wasm32 and other
+ * no-assembly ILP32 builds), specialised and unrolled for n=12 (384-bit)
+ * and n=8 (256-bit). Everything else, and every 64-bit-limb build, keeps
+ * mul_mont_n above.
+ *
+ * The generic loop is CIOS with a 32-bit carry chain through every row:
+ * each limb waits for the carry out of the one below it. Here a row is
+ * instead accumulated into 64-bit "digits" with NO carry chain: a digit is
+ * normalised as lo32(own) + hi32(neighbour below), which is depth one and
+ * lets the compiler schedule the 12 multiply-adds of a row independently.
+ * The integer represented at every row boundary is identical to CIOS's, so
+ * the Montgomery form, the < 2^(32n+1) bound and the final branch-free
+ * conditional subtraction are exactly the generic loop's, and the output is
+ * bit-identical to mul_mont_n's for every input in blst's contract (a, b
+ * below the modulus) and for every a < 2^(32n) - p with any b < 2^(32n).
+ * Beyond that the generic loop is not exact (it folds the column-(n+1)
+ * carry out of "tmp[n] = hi + carry" back into column n on the next row);
+ * this code is. build/test_mont32.c checks both statements.
+ *
+ * Bound (n = 12 or 8, 32-bit limbs, 64-bit accumulators):
+ *   A digit is always lo32(x) + hi32(y) <= 2*(2^32-1) = 2^33-2.
+ *   A row adds ONE product a[j]*b_i <= (2^32-1)^2 = 2^64 - 2^33 + 1 to a
+ *   digit:  2^33-2 + 2^64-2^33+1 = 2^64-1.  Fits exactly, no overflow.
+ *   The reduction row adds ONE product m*p[j] with the same bound to a
+ *   freshly normalised digit (<= 2^33-2): same sum, fits exactly.
+ *   Two products cannot share a column (2*(2^64-2^33+1) > 2^64), so the
+ *   accumulation is split per row, normalised twice per row, as the
+ *   Rust reference implementation of this scheme (mul_lazy) does.
+ *   The top digit t[n]: t[n] = hi32(v[n]) with v[n] = lo32(t[n]_prev) +
+ *   hi32(u[n-1]) <= 1 + 2^32-1 = 2^32, so t[n] <= 1 by induction from 0.
+ *   The final normalisation carries at most 1 per digit (2^33-2+1 < 2^34,
+ *   >> 32 gives <= 1), so 'carry' = t[n] + c <= 2, and since the exact
+ *   value is T < 2^(32n+1) (a, b < 2^(32n)), carry is in fact 0 or 1 --
+ *   the same carry the generic loop ends with.
+ *   m: column 0 after normalisation is v[0] = lo32(u[0]) < 2^32, which is
+ *   the represented integer mod 2^32, so m = v[0]*n0 mod 2^32 is the same
+ *   m CIOS computes; v[0] + m*p[0] == 0 mod 2^32 and column 0 is dropped.
+ *
+ * Constant time: no data-dependent branches or indices; the only
+ * conditional is the masked select with a laundered mask, as above.
+ * ret may alias a or b: the inputs are only read inside the row loop and
+ * ret is written after it.
+ */
+#define LAZY_MASK ((llimb_t)0xffffffff)
+#define REP_0_7(X)  X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define REP_0_11(X) REP_0_7(X) X(8) X(9) X(10) X(11)
+#define REP_1_8(X)  X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8)
+#define REP_1_12(X) REP_1_8(X) X(9) X(10) X(11) X(12)
+
+#define LAZY_U(j)    u[j] = t[j] + (llimb_t)a[j] * bi;
+#define LAZY_U0(j)   u[j] = (llimb_t)a[j] * bi;              /* row 0 */
+#define LAZY_V(j)    v[j] = (u[j] & LAZY_MASK) + (u[j-1] >> LIMB_T_BITS);
+#define LAZY_W(j)    w[j] = v[j] + (llimb_t)m * p[j];
+#define LAZY_T(j)    t[j] = (w[j+1] & LAZY_MASK) + (w[j] >> LIMB_T_BITS);
+#define LAZY_NORM(j) limbx = t[j] + (limbx >> LIMB_T_BITS); \
+                     tmp[j] = (limb_t)limbx;
+
+#define MUL_MONT_LAZY_IMPL(bits, n, REP_LO, REP_HI) \
+static void mul_mont_lazy_##bits(limb_t ret[], const limb_t a[], \
+                                 const limb_t b[], const limb_t p[], \
+                                 limb_t n0) \
+{ \
+    llimb_t t[n+1], u[n+1], v[n+1], w[n+1], limbx; \
+    limb_t tmp[n], m, bi, mask, carry, borrow; \
+    size_t i; \
+\
+    /* row 0 peeled: the accumulator is empty, so u[j] = a[j]*b[0] */ \
+    bi = b[0]; \
+    REP_LO(LAZY_U0) u[n] = 0; \
+    v[0] = u[0] & LAZY_MASK; REP_HI(LAZY_V) \
+    m = (limb_t)v[0] * n0; \
+    REP_LO(LAZY_W) w[n] = v[n]; \
+    REP_LO(LAZY_T) t[n] = w[n] >> LIMB_T_BITS; \
+    for (i=1; i<n; i++) { \
+        bi = b[i]; \
+        REP_LO(LAZY_U) u[n] = t[n]; \
+        v[0] = u[0] & LAZY_MASK; REP_HI(LAZY_V) \
+        m = (limb_t)v[0] * n0; \
+        REP_LO(LAZY_W) w[n] = v[n]; \
+        REP_LO(LAZY_T) t[n] = w[n] >> LIMB_T_BITS; \
+    } \
+\
+    limbx = 0; \
+    REP_LO(LAZY_NORM) \
+    carry = (limb_t)(t[n] + (limbx >> LIMB_T_BITS)); \
+\
+    for (borrow=0, i=0; i<n; i++) { \
+        limbx = tmp[i] - (p[i] + (llimb_t)borrow); \
+        ret[i] = (limb_t)limbx; \
+        borrow = (limb_t)(limbx >> LIMB_T_BITS) & 1; \
+    } \
+\
+    mask = carry - borrow; \
+    launder(mask); \
+\
+    for(i=0; i<n; i++) \
+        ret[i] = (ret[i] & ~mask) | (tmp[i] & mask); \
+}
+
+MUL_MONT_LAZY_IMPL(256, 8, REP_0_7, REP_1_8)
+MUL_MONT_LAZY_IMPL(384, 12, REP_0_11, REP_1_12)
+
+#undef MUL_MONT_LAZY_IMPL
+#undef LAZY_NORM
+#undef LAZY_T
+#undef LAZY_W
+#undef LAZY_V
+#undef LAZY_U0
+#undef LAZY_U
+#undef REP_1_12
+#undef REP_1_8
+#undef REP_0_11
+#undef REP_0_7
+#undef LAZY_MASK
+
+#define MUL_MONT_IMPL(bits) \
+inline void mul_mont_##bits(vec##bits ret, const vec##bits a, \
+                            const vec##bits b, const vec##bits p, limb_t n0) \
+{   mul_mont_lazy_##bits(ret, a, b, p, n0);   } \
+\
+inline void sqr_mont_##bits(vec##bits ret, const vec##bits a, \
+                            const vec##bits p, limb_t n0) \
+{   mul_mont_lazy_##bits(ret, a, a, p, n0);   }
+#else
 #define MUL_MONT_IMPL(bits) \
 inline void mul_mont_##bits(vec##bits ret, const vec##bits a, \
                             const vec##bits b, const vec##bits p, limb_t n0) \
@@ -89,6 +225,7 @@ inline void mul_mont_##bits(vec##bits ret, const vec##bits a, \
 inline void sqr_mont_##bits(vec##bits ret, const vec##bits a, \
                             const vec##bits p, limb_t n0) \
 {   mul_mont_n(ret, a, a, p, n0, NLIMBS(bits));   }
+#endif
 
 /*
  * 256-bit subroutines can handle arbitrary modulus, even non-"sparse",
@@ -128,10 +265,90 @@ static void add_mod_n(limb_t ret[], const limb_t a[], const limb_t b[],
         ret[i] = (ret[i] & ~mask) | (tmp[i] & mask);
 }
 
+#if LIMB_T_BITS==32
+/*
+ * Unrolled modular add/sub (and the three helpers built out of the same two
+ * chains) for 32-bit limbs - wasm32 above all - specialised for n=12
+ * (384-bit) and n=8 (256-bit). Everything else, and every 64-bit-limb
+ * build, keeps the generic loops above and below.
+ *
+ * Unlike the multiplication there is no lazy-carry trick to play: the carry
+ * chain IS the operation. A shape that runs the two chains of an addition
+ * INDEPENDENTLY - a+b in one, a+b-p in another biased by 2^32 per limb so it
+ * stays unsigned, selecting on the second chain's carry-out, which is
+ * provably carry-borrow+1 - was written and measured (as add_fused /
+ * sub_fused in a Rust reference implementation, priced in V8) and came
+ * out SLOWER in V8 than the plain unrolled shape: 12.0 vs
+ * 10.3 ns for the addition, 9.2 vs 8.9 ns for the subtraction. It does the
+ * same number of 64-bit operations but has to carry two bits per limb
+ * instead of one, and the two chains do not overlap the way the pipelined
+ * pass-1/pass-2 of the plain shape already does. So it is not used here.
+ *
+ * What is left is worth having anyway, and it is all structural:
+ *   - the trip count is a constant, so the chains are unrolled and the
+ *     compiler keeps the limbs in wasm locals instead of memory;
+ *   - the intermediates are fixed-size arrays, not VLAs, so there is no
+ *     runtime stack adjustment and no address that escapes;
+ *   - every pass writes a local and `ret` is stored exactly ONCE, at the
+ *     end. In the generic loops an intermediate pass stores through `ret`,
+ *     which may alias `a`, `b` or `p`, so the following pass has to reload
+ *     them; here nothing aliases.
+ *
+ * The arithmetic is the generic loops', step for step: the same chains in
+ * the same order over the same 64-bit `limbx`, the same `mask = carry -
+ * borrow` (including the carry==1, borrow==0 corner, where that mask is 1
+ * and the generic loop's select is a per-limb mixture - reproduced, not
+ * repaired), and the same laundered masked select. The output is therefore
+ * bit-identical to add_mod_n / sub_mod_n / mul_by_3_mod_n / lshift_mod_n /
+ * cneg_mod_n for EVERY input below 2^(32n), not merely for inputs below the
+ * modulus. build/test_mont32.c checks exactly that.
+ *
+ * Constant time: no data-dependent branches or memory indices; the only
+ * conditional is the masked select with a laundered mask, as upstream.
+ * `ret` may alias `a` or `b`: every input limb is read before `ret` is
+ * written.
+ */
+#define MOD_REP_0_7(X)  X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define MOD_REP_0_11(X) MOD_REP_0_7(X) X(8) X(9) X(10) X(11)
+
+#define MOD_ADD_AB(j)  limbx = a[j] + (b[j] + (llimb_t)carry); \
+                       tmp[j] = (limb_t)limbx; \
+                       carry = (limb_t)(limbx >> LIMB_T_BITS);
+#define MOD_SUB_TP(j)  limbx = tmp[j] - (p[j] + (llimb_t)borrow); \
+                       dif[j] = (limb_t)limbx; \
+                       borrow = (limb_t)(limbx >> LIMB_T_BITS) & 1;
+#define MOD_SELECT(j)  ret[j] = (dif[j] & ~mask) | (tmp[j] & mask);
+
+#define ADD_MOD_UNROLLED_IMPL(bits, n, REP) \
+static void add_mod_unrolled_##bits(limb_t ret[], const limb_t a[], \
+                                    const limb_t b[], const limb_t p[]) \
+{ \
+    llimb_t limbx; \
+    limb_t mask, carry = 0, borrow = 0, tmp[n], dif[n]; \
+\
+    REP(MOD_ADD_AB) \
+    REP(MOD_SUB_TP) \
+\
+    mask = carry - borrow; \
+    launder(mask); \
+\
+    REP(MOD_SELECT) \
+}
+
+ADD_MOD_UNROLLED_IMPL(256, 8, MOD_REP_0_7)
+ADD_MOD_UNROLLED_IMPL(384, 12, MOD_REP_0_11)
+#undef ADD_MOD_UNROLLED_IMPL
+
+#define ADD_MOD_IMPL(bits) \
+inline void add_mod_##bits(vec##bits ret, const vec##bits a, \
+                           const vec##bits b, const vec##bits p) \
+{   add_mod_unrolled_##bits(ret, a, b, p);   }
+#else
 #define ADD_MOD_IMPL(bits) \
 inline void add_mod_##bits(vec##bits ret, const vec##bits a, \
                            const vec##bits b, const vec##bits p) \
 {   add_mod_n(ret, a, b, p, NLIMBS(bits));   }
+#endif
 
 ADD_MOD_IMPL(256)
 ADD_MOD_IMPL(384)
@@ -160,14 +377,52 @@ static void sub_mod_n(limb_t ret[], const limb_t a[], const limb_t b[],
     }
 }
 
+#if LIMB_T_BITS==32
+#define MOD_SUB_AB(j)  limbx = a[j] - (b[j] + (llimb_t)borrow); \
+                       dif[j] = (limb_t)limbx; \
+                       borrow = (limb_t)(limbx >> LIMB_T_BITS) & 1;
+#define MOD_ADD_MP(j)  limbx = dif[j] + ((p[j] & mask) + (llimb_t)carry); \
+                       ret[j] = (limb_t)limbx; \
+                       carry = (limb_t)(limbx >> LIMB_T_BITS);
+
+#define SUB_MOD_UNROLLED_IMPL(bits, n, REP) \
+static void sub_mod_unrolled_##bits(limb_t ret[], const limb_t a[], \
+                                    const limb_t b[], const limb_t p[]) \
+{ \
+    llimb_t limbx; \
+    limb_t mask, carry = 0, borrow = 0, dif[n]; \
+\
+    REP(MOD_SUB_AB) \
+\
+    mask = (limb_t)0 - borrow; \
+    launder(mask); \
+\
+    REP(MOD_ADD_MP) \
+}
+
+SUB_MOD_UNROLLED_IMPL(256, 8, MOD_REP_0_7)
+SUB_MOD_UNROLLED_IMPL(384, 12, MOD_REP_0_11)
+#undef SUB_MOD_UNROLLED_IMPL
+
+#define SUB_MOD_IMPL(bits) \
+inline void sub_mod_##bits(vec##bits ret, const vec##bits a, \
+                           const vec##bits b, const vec##bits p) \
+{   sub_mod_unrolled_##bits(ret, a, b, p);   }
+#else
 #define SUB_MOD_IMPL(bits) \
 inline void sub_mod_##bits(vec##bits ret, const vec##bits a, \
                            const vec##bits b, const vec##bits p) \
 {   sub_mod_n(ret, a, b, p, NLIMBS(bits));   }
+#endif
 
 SUB_MOD_IMPL(256)
 SUB_MOD_IMPL(384)
 
+#if LIMB_T_BITS==32 && defined(__GNUC__)
+__attribute__((unused))     /* as mul_mont_n: under 32-bit limbs the n=12 and
+                               n=8 wrappers take the unrolled specialisation
+                               below; this stays as the tested reference */
+#endif
 static void mul_by_3_mod_n(limb_t ret[], const limb_t a[], const limb_t p[],
                            size_t n)
 {
@@ -213,14 +468,60 @@ static void mul_by_3_mod_n(limb_t ret[], const limb_t a[], const limb_t p[],
         ret[i] = (ret[i] & ~mask) | (tmp[i] & mask);
 }
 
+#if LIMB_T_BITS==32
+#define MOD_DOUBLE(j)  { limb_t aj = a[j]; \
+                         tmp[j] = aj<<1 | carry; \
+                         carry = aj>>(LIMB_T_BITS-1); }
+#define MOD_SEL_2A(j)  two_a[j] = (dif[j] & ~mask) | (tmp[j] & mask);
+#define MOD_ADD_A2A(j) limbx = a[j] + (two_a[j] + (llimb_t)carry); \
+                       tmp[j] = (limb_t)limbx; \
+                       carry = (limb_t)(limbx >> LIMB_T_BITS);
+
+#define MUL_BY_3_MOD_UNROLLED_IMPL(bits, n, REP) \
+static void mul_by_3_mod_unrolled_##bits(limb_t ret[], const limb_t a[], \
+                                         const limb_t p[]) \
+{ \
+    llimb_t limbx; \
+    limb_t mask, carry = 0, borrow = 0, tmp[n], dif[n], two_a[n]; \
+\
+    REP(MOD_DOUBLE) \
+    REP(MOD_SUB_TP) \
+    mask = carry - borrow; \
+    launder(mask); \
+    REP(MOD_SEL_2A) \
+\
+    carry = 0; \
+    borrow = 0; \
+    REP(MOD_ADD_A2A) \
+    REP(MOD_SUB_TP) \
+    mask = carry - borrow; \
+    launder(mask); \
+    REP(MOD_SELECT) \
+}
+
+MUL_BY_3_MOD_UNROLLED_IMPL(256, 8, MOD_REP_0_7)
+MUL_BY_3_MOD_UNROLLED_IMPL(384, 12, MOD_REP_0_11)
+#undef MUL_BY_3_MOD_UNROLLED_IMPL
+
+#define MUL_BY_3_MOD_IMPL(bits) \
+inline void mul_by_3_mod_##bits(vec##bits ret, const vec##bits a, \
+                                const vec##bits p) \
+{   mul_by_3_mod_unrolled_##bits(ret, a, p);   }
+#else
 #define MUL_BY_3_MOD_IMPL(bits) \
 inline void mul_by_3_mod_##bits(vec##bits ret, const vec##bits a, \
                                 const vec##bits p) \
 {   mul_by_3_mod_n(ret, a, p, NLIMBS(bits));   }
+#endif
 
 MUL_BY_3_MOD_IMPL(256)
 MUL_BY_3_MOD_IMPL(384)
 
+#if LIMB_T_BITS==32 && defined(__GNUC__)
+__attribute__((unused))     /* as mul_mont_n: under 32-bit limbs the n=12 and
+                               n=8 wrappers take the unrolled specialisation
+                               below; this stays as the tested reference */
+#endif
 static void lshift_mod_n(limb_t ret[], const limb_t a[], size_t count,
                          const limb_t p[], size_t n)
 {
@@ -253,14 +554,51 @@ static void lshift_mod_n(limb_t ret[], const limb_t a[], size_t count,
     }
 }
 
+#if LIMB_T_BITS==32
+#define LSHIFT_MOD_UNROLLED_IMPL(bits, n, REP) \
+static void lshift_mod_unrolled_##bits(limb_t ret[], const limb_t a[], \
+                                       size_t count, const limb_t p[]) \
+{ \
+    llimb_t limbx; \
+    limb_t mask, carry, borrow, tmp[n], dif[n]; \
+\
+    __builtin_assume(count != 0); \
+    while (count--) { \
+        carry = 0; \
+        REP(MOD_DOUBLE) \
+        borrow = 0; \
+        REP(MOD_SUB_TP) \
+        mask = carry - borrow; \
+        launder(mask); \
+        REP(MOD_SELECT) \
+\
+        a = ret; \
+    } \
+}
+
+LSHIFT_MOD_UNROLLED_IMPL(256, 8, MOD_REP_0_7)
+LSHIFT_MOD_UNROLLED_IMPL(384, 12, MOD_REP_0_11)
+#undef LSHIFT_MOD_UNROLLED_IMPL
+
+#define LSHIFT_MOD_IMPL(bits) \
+inline void lshift_mod_##bits(vec##bits ret, const vec##bits a, size_t count, \
+                              const vec##bits p) \
+{   lshift_mod_unrolled_##bits(ret, a, count, p);   }
+#else
 #define LSHIFT_MOD_IMPL(bits) \
 inline void lshift_mod_##bits(vec##bits ret, const vec##bits a, size_t count, \
                               const vec##bits p) \
 {   lshift_mod_n(ret, a, count, p, NLIMBS(bits));   }
+#endif
 
 LSHIFT_MOD_IMPL(256)
 LSHIFT_MOD_IMPL(384)
 
+#if LIMB_T_BITS==32 && defined(__GNUC__)
+__attribute__((unused))     /* as mul_mont_n: under 32-bit limbs the n=12 and
+                               n=8 wrappers take the unrolled specialisation
+                               below; this stays as the tested reference */
+#endif
 static void cneg_mod_n(limb_t ret[], const limb_t a[], bool_t flag,
                        const limb_t p[], size_t n)
 {
@@ -282,13 +620,59 @@ static void cneg_mod_n(limb_t ret[], const limb_t a[], bool_t flag,
         ret[i] = (a[i] & ~mask) | (tmp[i] & mask);
 }
 
+#if LIMB_T_BITS==32
+#define MOD_NEG_PA(j)  limbx = p[j] - (a[j] + (llimb_t)borrow); \
+                       tmp[j] = (limb_t)limbx; \
+                       borrow = (limb_t)(limbx >> LIMB_T_BITS) & 1;
+#define MOD_CSELECT(j) ret[j] = (a[j] & ~mask) | (tmp[j] & mask);
+
+#define CNEG_MOD_UNROLLED_IMPL(bits, n, REP) \
+static void cneg_mod_unrolled_##bits(limb_t ret[], const limb_t a[], \
+                                     bool_t flag, const limb_t p[]) \
+{ \
+    llimb_t limbx; \
+    limb_t borrow = 0, mask, tmp[n]; \
+\
+    REP(MOD_NEG_PA) \
+\
+    flag &= vec_is_zero(a, sizeof(tmp)) ^ 1; \
+    mask = (limb_t)0 - flag; \
+\
+    REP(MOD_CSELECT) \
+}
+
+CNEG_MOD_UNROLLED_IMPL(256, 8, MOD_REP_0_7)
+CNEG_MOD_UNROLLED_IMPL(384, 12, MOD_REP_0_11)
+#undef CNEG_MOD_UNROLLED_IMPL
+
+#define CNEG_MOD_IMPL(bits) \
+inline void cneg_mod_##bits(vec##bits ret, const vec##bits a, bool_t flag, \
+                            const vec##bits p) \
+{   cneg_mod_unrolled_##bits(ret, a, flag, p);   }
+#else
 #define CNEG_MOD_IMPL(bits) \
 inline void cneg_mod_##bits(vec##bits ret, const vec##bits a, bool_t flag, \
                             const vec##bits p) \
 {   cneg_mod_n(ret, a, flag, p, NLIMBS(bits));   }
+#endif
 
 CNEG_MOD_IMPL(256)
 CNEG_MOD_IMPL(384)
+
+#if LIMB_T_BITS==32
+#undef MOD_CSELECT
+#undef MOD_NEG_PA
+#undef MOD_ADD_A2A
+#undef MOD_SEL_2A
+#undef MOD_DOUBLE
+#undef MOD_ADD_MP
+#undef MOD_SUB_AB
+#undef MOD_SELECT
+#undef MOD_SUB_TP
+#undef MOD_ADD_AB
+#undef MOD_REP_0_11
+#undef MOD_REP_0_7
+#endif
 
 static limb_t check_mod_n(const byte a[], const limb_t p[], size_t n)
 {
@@ -568,14 +952,14 @@ void mul_mont_384x(vec384x ret, const vec384x a, const vec384x b,
 {
     vec384 aa, bb, cc;
 
-    add_mod_n(aa, a[0], a[1], p, NLIMBS(384));
-    add_mod_n(bb, b[0], b[1], p, NLIMBS(384));
-    mul_mont_n(bb, bb, aa, p, n0, NLIMBS(384));
-    mul_mont_n(aa, a[0], b[0], p, n0, NLIMBS(384));
-    mul_mont_n(cc, a[1], b[1], p, n0, NLIMBS(384));
-    sub_mod_n(ret[0], aa, cc, p, NLIMBS(384));
-    sub_mod_n(ret[1], bb, aa, p, NLIMBS(384));
-    sub_mod_n(ret[1], ret[1], cc, p, NLIMBS(384));
+    add_mod_384(aa, a[0], a[1], p);
+    add_mod_384(bb, b[0], b[1], p);
+    mul_mont_384(bb, bb, aa, p, n0);
+    mul_mont_384(aa, a[0], b[0], p, n0);
+    mul_mont_384(cc, a[1], b[1], p, n0);
+    sub_mod_384(ret[0], aa, cc, p);
+    sub_mod_384(ret[1], bb, aa, p);
+    sub_mod_384(ret[1], ret[1], cc, p);
 }
 
 /*
@@ -632,7 +1016,7 @@ void sqr_n_mul_mont_383(vec384 ret, const vec384 a, size_t count,
         mul_mont_nonred_n(ret, a, a, p, n0, NLIMBS(384));
         a = ret;
     }
-    mul_mont_n(ret, ret, b, p, n0, NLIMBS(384));
+    mul_mont_384(ret, ret, b, p, n0);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
